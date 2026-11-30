@@ -33,7 +33,7 @@ use crate::{
             PimdirActionStatus, PimdirParkedAction, PimdirPendingAction, action_status,
             overlaid_actions, pending_actions,
         },
-        rows, schema,
+        rows, schema, write,
         write::{
             PimdirSummaryTable, attach_address, binding_from_row, kind_of, load_addresses,
             load_summaries_by, tables_of,
@@ -63,6 +63,21 @@ pub struct PimdirReader {
     pub(crate) hash: PimdirHashAlgo,
     /// Whether item reads fold the pending queue over the rows (§15.4).
     overlay: bool,
+    /// The whole hub this connection read last.
+    pub(crate) hub_memo: write::HubMemo,
+}
+
+/// How often a connection read a collection's whole hub from the database
+/// and how often it reused the one it had read last.
+///
+/// The reads a debug build makes to compare a reused hub are not counted:
+/// the counts are those of a release build.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct PimdirHubReads {
+    /// Whole-hub reads the database answered.
+    pub read: u64,
+    /// Whole-hub reads the last one read answered, the database unchanged.
+    pub reused: u64,
 }
 
 /// A collection as a read reports it, kind-agnostic.
@@ -459,6 +474,7 @@ impl PimdirReader {
             dir,
             hash,
             overlay: false,
+            hub_memo: Default::default(),
         }
     }
 
@@ -474,6 +490,11 @@ impl PimdirReader {
     /// Whether this reader folds the pending queue over its item reads.
     pub fn overlays_pending(&self) -> bool {
         self.overlay
+    }
+
+    /// The whole-hub reads of this connection since it opened.
+    pub fn hub_reads(&self) -> PimdirHubReads {
+        self.hub_memo.counts()
     }
 
     /// The hash this store names its objects by (§5).

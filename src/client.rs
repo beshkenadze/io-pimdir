@@ -254,7 +254,16 @@ impl PimdirStore {
 
     /// A collection's whole hub: every source's items and bindings.
     pub fn load_hub(&self, collection: impl AsRef<str>) -> Result<PimdirHub, PimdirError> {
-        write::read_hub(&self.conn, collection.as_ref(), None)
+        self.load_hub_shared(collection).map(|hub| (*hub).clone())
+    }
+
+    /// [`load_hub`](Self::load_hub) without the copy: the hub this
+    /// connection read last, when the database has not changed since.
+    pub fn load_hub_shared(
+        &self,
+        collection: impl AsRef<str>,
+    ) -> Result<Arc<PimdirHub>, PimdirError> {
+        write::whole_hub(&self.conn, &self.hub_memo, collection.as_ref())
     }
 
     /// Declares a collection's media type, creating the row if absent

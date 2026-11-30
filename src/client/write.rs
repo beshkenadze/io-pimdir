@@ -11,7 +11,10 @@ use alloc::{string::String, vec, vec::Vec};
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    sync::Arc,
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use rusqlite::{
@@ -21,8 +24,8 @@ use rusqlite::{
 use crate::{
     change::{PimdirDropReason, PimdirWriteOp},
     client::{
-        PimdirError, PimdirSourceStore, attachments, blobs::PimdirBlobs, busy_or_sql, release_pins,
-        rows,
+        PimdirError, PimdirSourceStore, attachments, blobs::PimdirBlobs, busy_or_sql,
+        reader::PimdirHubReads, release_pins, rows,
     },
     codec,
     collection::{
@@ -65,11 +68,16 @@ impl PimdirSourceStore {
         scope: &PimdirLoadScope,
     ) -> Result<PimdirLoaded, PimdirError> {
         let conn = &self.store.reader.conn;
-        let hub = match scope {
-            PimdirLoadScope::All => read_hub(conn, &collection.0, None)?,
+        let (shared, scoped);
+        let hub: &PimdirHub = match scope {
+            PimdirLoadScope::All => {
+                shared = whole_hub(conn, &self.store.reader.hub_memo, &collection.0)?;
+                &shared
+            }
             PimdirLoadScope::Links(links) => {
                 let links: Vec<String> = links.iter().map(|l| l.0.clone()).collect();
-                read_hub(conn, &collection.0, Some(&links))?
+                scoped = read_hub(conn, &collection.0, Some(&links))?;
+                &scoped
             }
             PimdirLoadScope::Handles(handles) => {
                 let mut links = Vec::new();
@@ -80,7 +88,8 @@ impl PimdirSourceStore {
                     let offered = || handle.as_str().strip_prefix('\u{1}').map(String::from);
                     links.extend(bound.or_else(offered));
                 }
-                read_hub(conn, &collection.0, Some(&links))?
+                scoped = read_hub(conn, &collection.0, Some(&links))?;
+                &scoped
             }
         };
 
@@ -675,6 +684,82 @@ fn batch_links(
     }
 
     Ok(links.into_iter().collect())
+}
+
+/// The whole hub a connection read last, and the database as it saw it.
+#[derive(Default)]
+pub(crate) struct HubMemo {
+    held: Mutex<Option<HeldHub>>,
+    read: AtomicU64,
+    reused: AtomicU64,
+}
+
+/// One collection's whole hub, as read.
+struct HeldHub {
+    collection: String,
+    /// `PRAGMA data_version`, which a commit of any other connection moves.
+    version: i64,
+    /// The rows this connection changed since it opened.
+    changes: u64,
+    hub: Arc<PimdirHub>,
+}
+
+impl HubMemo {
+    pub(crate) fn counts(&self) -> PimdirHubReads {
+        PimdirHubReads {
+            read: self.read.load(Ordering::Relaxed),
+            reused: self.reused.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// A collection's whole hub, read again only once the database changed for
+/// this connection: a commit of another connection moves `data_version`, a
+/// row this one changes moves its own count. A read inside a transaction
+/// is never kept, as a rollback would leave it standing.
+pub(crate) fn whole_hub(
+    conn: &Connection,
+    memo: &HubMemo,
+    collection: &str,
+) -> Result<Arc<PimdirHub>, PimdirError> {
+    if !conn.is_autocommit() {
+        memo.read.fetch_add(1, Ordering::Relaxed);
+        return Ok(Arc::new(read_hub(conn, collection, None)?));
+    }
+    let version = data_version(conn)?;
+    let changes = conn.total_changes();
+    let mut held = memo.held.lock().unwrap_or_else(PoisonError::into_inner);
+    let kept = held.as_ref().filter(|kept| {
+        kept.collection == collection && kept.version == version && kept.changes == changes
+    });
+    if let Some(kept) = kept {
+        // NOTE: a debug build reads again and compares, so every test of
+        // every consumer checks the rule above. Another connection may
+        // commit between the two reads, which then is no stale hub.
+        if !cfg!(debug_assertions) || *kept.hub == read_hub(conn, collection, None)? {
+            memo.reused.fetch_add(1, Ordering::Relaxed);
+            return Ok(kept.hub.clone());
+        }
+        assert!(
+            data_version(conn)? != version,
+            "the hub of {collection} was kept past a change of the database"
+        );
+    }
+    let hub = Arc::new(read_hub(conn, collection, None)?);
+    memo.read.fetch_add(1, Ordering::Relaxed);
+    *held = Some(HeldHub {
+        collection: collection.into(),
+        version,
+        changes,
+        hub: hub.clone(),
+    });
+    Ok(hub)
+}
+
+/// `PRAGMA data_version`: differs between two readings of one connection
+/// when another connection committed in between.
+fn data_version(conn: &Connection) -> Result<i64, PimdirError> {
+    Ok(conn.pragma_query_value(None, "data_version", |row| row.get(0))?)
 }
 
 /// Reads a collection's hub: its policy, items, bindings, summaries and
@@ -2037,5 +2122,80 @@ mod binding_location_tests {
                 Some(minted_destination)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod hub_memo_tests {
+    use super::*;
+    use crate::client::PimdirStore;
+
+    fn opened(dir: &std::path::Path) -> PimdirSourceStore {
+        let store = PimdirStore::open(dir).unwrap().for_source("source");
+        store.ensure_collection("box", "message/rfc822").unwrap();
+        store
+    }
+
+    fn add(conn: &Connection, link: &str, seq: i64) {
+        conn.execute(
+            "INSERT INTO items(collection,link_id,seq,level) VALUES ('box',?1,?2,1)",
+            rusqlite::params![link, seq],
+        )
+        .unwrap();
+    }
+
+    fn links(store: &PimdirSourceStore) -> Vec<String> {
+        let hub = store.load_hub("box").unwrap();
+        hub.items.into_keys().map(|link| link.0).collect()
+    }
+
+    #[test]
+    fn an_unchanged_database_is_read_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = opened(dir.path());
+        add(&store.store.reader.conn, "a", 1);
+        assert_eq!(links(&store), ["a"]);
+        assert_eq!(links(&store), ["a"]);
+        store
+            .load(&PimdirCollectionId("box".into()), &PimdirLoadScope::All)
+            .unwrap();
+        assert_eq!(store.hub_reads(), PimdirHubReads { read: 1, reused: 2 });
+    }
+
+    #[test]
+    fn a_row_this_connection_writes_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = opened(dir.path());
+        add(&store.store.reader.conn, "a", 1);
+        assert_eq!(links(&store), ["a"]);
+        add(&store.store.reader.conn, "b", 2);
+        assert_eq!(links(&store), ["a", "b"]);
+        assert_eq!(store.hub_reads(), PimdirHubReads { read: 2, reused: 0 });
+    }
+
+    #[test]
+    fn a_commit_of_another_connection_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = opened(dir.path());
+        let other = opened(dir.path());
+        add(&store.store.reader.conn, "a", 1);
+        assert_eq!(links(&store), ["a"]);
+        assert_eq!(links(&other), ["a"]);
+        add(&other.store.reader.conn, "b", 2);
+        assert_eq!(links(&store), ["a", "b"]);
+        assert_eq!(links(&other), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_read_inside_a_transaction_is_not_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = opened(dir.path());
+        add(&store.store.reader.conn, "a", 1);
+        assert_eq!(links(&store), ["a"]);
+        let tx = store.store.reader.conn.unchecked_transaction().unwrap();
+        add(&tx, "b", 2);
+        assert_eq!(links(&store), ["a", "b"]);
+        drop(tx);
+        assert_eq!(links(&store), ["a"]);
     }
 }
