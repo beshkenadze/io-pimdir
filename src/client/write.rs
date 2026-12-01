@@ -65,8 +65,22 @@ impl PimdirSourceStore {
         scope: &PimdirLoadScope,
     ) -> Result<PimdirLoaded, PimdirError> {
         let conn = &self.store.reader.conn;
+        let empty = match scope {
+            PimdirLoadScope::Handles(handles) => handles.is_empty(),
+            PimdirLoadScope::Links(links) => links.is_empty(),
+            PimdirLoadScope::All => false,
+        };
+        if empty {
+            let state = self.load_sync_state(collection)?;
+            return Ok(PimdirLoaded {
+                checkpoint: state.checkpoint,
+                coverage: state.coverage,
+                round: state.round,
+                ..PimdirLoaded::default()
+            });
+        }
         let hub = match scope {
-            PimdirLoadScope::All => read_hub(conn, &collection.0, None)?,
+            PimdirLoadScope::All => self.load_hub(collection)?,
             PimdirLoadScope::Links(links) => {
                 let links: Vec<String> = links.iter().map(|l| l.0.clone()).collect();
                 read_hub(conn, &collection.0, Some(&links))?
@@ -173,6 +187,14 @@ impl PimdirSourceStore {
             held,
             superseded,
         })
+    }
+
+    /// Reads only the committed checkpoint, coverage and round of this source.
+    pub fn load_sync_state(
+        &self,
+        collection: &PimdirCollectionId,
+    ) -> Result<PimdirSyncState, PimdirError> {
+        sync_state(&self.conn, collection.as_ref(), &self.source)
     }
 
     /// Resolves which link ids already hold a body, within this handle's
@@ -460,10 +482,14 @@ fn ensure_collection(
 /// One source's sync state of a collection (SYNC §5): its checkpoint,
 /// the coverage it serves and the round under way. A store its owner has
 /// not reconciled reads with no coverage and no round.
-pub(crate) struct PimdirSyncState {
-    pub(crate) checkpoint: Option<PimdirCheckpoint>,
-    pub(crate) coverage: Option<PimdirCoverage>,
-    pub(crate) round: Option<PimdirRound>,
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PimdirSyncState {
+    /// The last sync checkpoint, if ever synced.
+    pub checkpoint: Option<PimdirCheckpoint>,
+    /// What the last closed round covered.
+    pub coverage: Option<PimdirCoverage>,
+    /// The round under way, if any.
+    pub round: Option<PimdirRound>,
 }
 
 /// Reads a source's checkpoint with its coverage (`load_checkpoint`) and
@@ -975,17 +1001,38 @@ pub(crate) fn load_summaries_by(
     collection: &str,
     links: Option<&str>,
 ) -> rusqlite::Result<Vec<(PimdirLinkId, PimdirSummary)>> {
-    let loaded = rows(
-        conn,
-        statement,
-        named_params! { ":collection": collection, ":links": links },
-        |row| Ok((PimdirLinkId(row.get(0)?), table.read_row(row, 1)?)),
-    )?;
+    let loaded = collection_rows(conn, statement, collection, links, |row| {
+        Ok((PimdirLinkId(row.get(0)?), table.read_row(row, 1)?))
+    })?;
 
     Ok(loaded
         .into_iter()
         .filter_map(|(link, summary)| Some((link, summary?)))
         .collect())
+}
+
+fn collection_rows<T>(
+    conn: &Connection,
+    statement: &str,
+    collection: &str,
+    links: Option<&str>,
+    map: impl FnMut(&Row) -> rusqlite::Result<T>,
+) -> rusqlite::Result<Vec<T>> {
+    let statement = sql::collection_read(statement, links.is_some());
+    match links {
+        Some(links) => rows(
+            conn,
+            &statement,
+            named_params! { ":collection": collection, ":links": links },
+            map,
+        ),
+        None => rows(
+            conn,
+            &statement,
+            named_params! { ":collection": collection },
+            map,
+        ),
+    }
 }
 
 /// The addresses of a collection's items, or of `:links`, in document order.
@@ -994,10 +1041,11 @@ pub(crate) fn load_addresses(
     collection: &str,
     links: Option<&str>,
 ) -> rusqlite::Result<Vec<(PimdirLinkId, PimdirAddressRole, PimdirAddress)>> {
-    let loaded = rows(
+    let loaded = collection_rows(
         conn,
         sql::LOAD_ADDRESSES_BY_LINK,
-        named_params! { ":collection": collection, ":links": links },
+        collection,
+        links,
         |row| {
             Ok((
                 PimdirLinkId(row.get(0)?),

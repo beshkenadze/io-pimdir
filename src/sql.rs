@@ -7,10 +7,7 @@
 //! is reachable by name for an implementation holding its own SQLite
 //! binding.
 //!
-//! The statements of this crate's own are the operator tool's, behind
-//! `pimdir check` and `store info`, and the narrowed coverage count the
-//! search coverage reads: nothing on a profile's path, so an
-//! implementation of the standard needs none of them.
+//! This crate also supplies operator queries and narrower collection reads.
 //!
 //! `search` (feature `search`) holds the index's, from
 //! migrations/search/ and queries/search/, on the same terms.
@@ -36,7 +33,92 @@ pub fn all() -> impl Iterator<Item = (&'static str, &'static str)> {
     CANONICAL.iter().chain(OWN).copied()
 }
 
+// The canonical reads share a nullable scope. The optional OR prevents
+// SQLite from seeking both columns of the primary key on a scoped read.
+#[cfg(feature = "client")]
+pub(crate) fn collection_read(statement: &str, scoped: bool) -> alloc::string::String {
+    const OPTIONAL: &str =
+        "\n  AND (:links IS NULL OR link_id IN (SELECT value FROM json_each(:links)))";
+    const SCOPED: &str = "\n  AND link_id IN (SELECT value FROM json_each(:links))";
+    debug_assert!(statement.contains(OPTIONAL));
+    statement.replace(OPTIONAL, if scoped { SCOPED } else { "" })
+}
+
+// The same witness as binding_from_row: NULL flags do not imply an absent
+// base, and old rows can still carry one of the value columns alone.
+macro_rules! has_base {
+    ($binding:literal) => {
+        concat!(
+            "(",
+            $binding,
+            ".base_present <> 0 OR ",
+            $binding,
+            ".base_flags IS NOT NULL OR ",
+            $binding,
+            ".base_object IS NOT NULL OR ",
+            $binding,
+            ".base_revision IS NOT NULL)"
+        )
+    };
+}
+
 statements! {
+/// Live items whose shared body is held.
+SHARED_BODIES = r#"SELECT link_id, object_hash FROM items
+WHERE collection = :collection AND retained_at IS NULL AND deleted = 0
+  AND object_hash IS NOT NULL;"#;
+
+/// Previously recorded conflict bodies, including those on live tombstones.
+HUB_DIVERGENCES = r#"SELECT link_id, conflict_object FROM items INDEXED BY items_conflicted
+WHERE collection = :collection AND retained_at IS NULL AND conflicted = 1
+  AND conflict_object IS NOT NULL;"#;
+
+/// Links with an ancestor and a bodyless acknowledged base on both sides.
+BODYLESS_CHANGES = concat!(r#"SELECT i.link_id, l.handle, r.handle, r.base_revision, r.base_flags
+FROM json_each(:links) a
+CROSS JOIN items i
+CROSS JOIN bindings l
+CROSS JOIN bindings r
+WHERE i.collection = :collection AND i.link_id = a.value
+  AND i.retained_at IS NULL AND i.deleted = 0 AND i.object_hash IS NULL
+  AND l.collection = i.collection AND l.link_id = i.link_id AND l.source = :source
+  AND r.collection = i.collection AND r.link_id = i.link_id AND r.source = :target
+  AND l.base_object IS NULL AND r.base_object IS NULL AND "#, has_base!("l"),
+  " AND ", has_base!("r"), ";");
+
+/// Cross-source conflicts for which both source bindings and both bodies exist.
+HUB_CONFLICTS = r#"SELECT i.link_id, i.conflict_object
+FROM items i INDEXED BY items_conflicted
+CROSS JOIN bindings l
+CROSS JOIN bindings r
+WHERE i.collection = :collection AND i.conflicted = 1 AND i.retained_at IS NULL
+  AND i.deleted = 0 AND i.object_hash IS NOT NULL AND i.conflict_object IS NOT NULL
+  AND l.collection = i.collection AND l.link_id = i.link_id AND l.source = :source
+  AND r.collection = i.collection AND r.link_id = i.link_id AND r.source = :target
+  AND r.conflicted = 0;"#;
+
+/// Item-wide or binding conflicts which can project as conflicts on one side.
+CONFLICTED_LINKS = r#"SELECT i.link_id
+FROM items i INDEXED BY items_conflicted
+CROSS JOIN bindings b
+WHERE i.collection = :collection AND i.conflicted = 1 AND i.retained_at IS NULL
+  AND i.deleted = 0 AND b.collection = i.collection AND b.link_id = i.link_id
+  AND b.source = :source
+UNION ALL
+SELECT b.link_id
+FROM bindings b INDEXED BY bindings_conflicted
+CROSS JOIN items i
+WHERE b.collection = :collection AND b.conflicted = 1 AND b.source = :source
+  AND i.collection = b.collection AND i.link_id = b.link_id
+  AND i.retained_at IS NULL AND i.deleted = 0 AND i.conflicted = 0;"#;
+
+/// Non-retained items and those with a base on this source.
+BOUND_ITEM_COUNTS = concat!(r#"SELECT count(*), count(b.handle)
+FROM items i
+LEFT JOIN bindings b ON b.collection = i.collection AND b.link_id = i.link_id
+  AND b.source = :source AND "#, has_base!("b"), r#"
+WHERE i.collection = :collection AND i.retained_at IS NULL;"#);
+
 /// How many objects are indexed and what they weigh.
 OBJECT_STATS = r#"SELECT count(*), coalesce(sum(size), 0) FROM objects;"#;
 

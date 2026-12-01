@@ -15,6 +15,7 @@
 use alloc::{string::String, vec::Vec};
 
 use std::{
+    cell::Cell,
     fmt, fs, io,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
@@ -65,14 +66,20 @@ mod lock;
 mod run;
 #[doc(inline)]
 pub use run::PimdirRunError;
+mod reconcile_read;
 mod schema;
 mod write;
+#[doc(inline)]
+pub use reconcile_read::PimdirBodylessChange;
+#[doc(inline)]
+pub use write::PimdirSyncState;
 
 /// A pimdir store held as its owner (STORAGE §8).
 ///
 /// The write surface over the read surface every role shares.
 pub struct PimdirStore {
     reader: PimdirReader,
+    hub_reads: Cell<u64>,
     /// The exclusive owner lock (§8), held for the handle's lifetime and
     /// shared by every handle of this process, carrying the lock its
     /// writers and collector serialise on.
@@ -200,6 +207,7 @@ impl PimdirStore {
 
         Ok(Self {
             reader: PimdirReader::over(conn, dir.to_path_buf(), hash),
+            hub_reads: Cell::new(0),
             lock,
             account: None,
         })
@@ -227,6 +235,7 @@ impl PimdirStore {
 
         Ok(Self {
             reader: PimdirReader::over(conn, dir.to_path_buf(), hash),
+            hub_reads: Cell::new(0),
             lock,
             account: None,
         })
@@ -254,7 +263,26 @@ impl PimdirStore {
 
     /// A collection's whole hub: every source's items and bindings.
     pub fn load_hub(&self, collection: impl AsRef<str>) -> Result<PimdirHub, PimdirError> {
+        self.hub_reads.set(self.hub_reads.get() + 1);
         write::read_hub(&self.conn, collection.as_ref(), None)
+    }
+
+    /// How many whole hubs this owner connection has attempted to read.
+    pub fn hub_reads(&self) -> u64 {
+        self.hub_reads.get()
+    }
+
+    /// Reads the committed hub rows of just the selected links.
+    pub fn load_hub_links(
+        &self,
+        collection: &str,
+        links: &[PimdirLinkId],
+    ) -> Result<PimdirHub, PimdirError> {
+        if links.is_empty() {
+            return Ok(PimdirHub::default());
+        }
+        let links: Vec<_> = links.iter().map(|link| link.0.clone()).collect();
+        write::read_hub(&self.conn, collection, Some(&links))
     }
 
     /// Declares a collection's media type, creating the row if absent

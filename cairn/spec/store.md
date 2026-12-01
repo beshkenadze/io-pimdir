@@ -85,6 +85,19 @@ for its own source, and the shared database is the multi-source hub. `load_hub`
 reads a collection's whole hub (every source's bindings) for a consumer that
 projects each side.
 
+### Requirement: The owner reads reconciliation evidence at its requested scope
+`PimdirSourceStore::load_sync_state` SHALL read the source's checkpoint,
+coverage and round without querying hub rows or supersessions. A load with
+no handles or links SHALL take that path. Scoped loads SHALL seek summaries
+and addresses by collection and link key.
+
+The owner SHALL be able to stream the committed shared-body and item-conflict
+evidence and the keys of projected conflicts. The bodyless-change read SHALL
+limit candidates to caller-named links. Acknowledged binding counts SHALL
+count a still-bound tombstone and a stored base value from an older writer,
+and exclude retained items. A whole-hub read counter SHALL count attempts on
+one owner connection.
+
 ### Requirement: Collections declare a media type
 A collection SHALL carry a `kind` (an IANA media type). `ensure_collection` sets
 it; the lazy collection creation inside `write` uses `ON CONFLICT DO NOTHING` and
